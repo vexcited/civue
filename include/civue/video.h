@@ -21,12 +21,48 @@ extern "C" {
 
 typedef struct civue_video civue_video;
 
+constexpr size_t CIVUE_VIDEO_TYPE_MAX = 64;
+
+// the bytes of a video, read by the app with its own http client rather than
+// by the system's. the player reads them as it plays, from any offset, on
+// threads of its own. only `open`, `held` and `stop` are called from the main
+// thread, and only they must not block.
+typedef struct {
+  void *ctx;
+  // starts reading `url` and answers what the others take. null leaves the
+  // url to the system.
+  void *(*open)(void *ctx, const char *url);
+  // waits for the length of the file in bytes and its media type, such as
+  // video/mp4, into `type`, empty when the server gave none. false when the
+  // url gave nothing.
+  bool (*describe)(void *ctx, void *file, uint64_t *size,
+                   char type[static CIVUE_VIDEO_TYPE_MAX]);
+  // waits for some of the `len` bytes at `offset` and copies them to `out`.
+  // answers how many came, 0 at the end and -1 when it failed or stopped.
+  // reads of one file may run at once, from several threads.
+  int64_t (*read)(void *ctx, void *file, uint64_t offset, void *out,
+                  size_t len);
+  // how far the bytes from `offset` already came, `offset` when none did,
+  // for how much of the video is loaded where the system cannot tell. may
+  // be null. from the main thread, so it must not block.
+  uint64_t (*held)(void *ctx, void *file, uint64_t offset);
+  // makes what waits on `file` fail at once, and every call after. the video
+  // is going.
+  void (*stop)(void *ctx, void *file);
+  // frees `file` once nothing runs on it, from any thread, maybe after
+  // civue_video_free returned.
+  void (*close)(void *ctx, void *file);
+} civue_video_source;
+
 typedef struct {
   // starts playing as soon as it can.
   bool autoplay;
   // starts again from the start once it ends.
   bool loop;
   bool muted;
+  // where the bytes come from, the system's own loading when null. it lives
+  // as long as the videos that use it.
+  const civue_video_source *source;
 } civue_video_options;
 
 typedef enum : uint8_t {
@@ -53,7 +89,8 @@ typedef struct {
   float volume;
 } civue_video_info;
 
-// starts loading `url` at once, an http one or a file:// one.
+// starts loading `url` at once, an http one or a file:// one, through the
+// options' source when it takes it.
 civue_video *civue_video_new(const char *url, const civue_video_options *o);
 void civue_video_free(civue_video *v);
 

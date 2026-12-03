@@ -1,6 +1,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Metal/Metal.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 #include "darwin.h"
 
@@ -27,8 +28,210 @@ constexpr f64 SETTLE_SECONDS = 0.5;
 @implementation CivueVideoBox
 @end
 
+// the scheme that sends an asset's loading to the app's source.
+static NSString *const SOURCE_SCHEME = @"civue-video";
+// how much one read of the source asks for, so a cancelled request stops soon.
+constexpr usize SOURCE_CHUNK = 256 * 1024;
+
+// answers the system's requests for bytes with the app's source. what runs on
+// the file is counted in `loading`, it is closed once that is done after stop.
+@interface CivueVideoLoader : NSObject <AVAssetResourceLoaderDelegate> {
+@public
+  // a copy, close may come after the video went.
+  civue_video_source source;
+  void *file;
+  // where the system calls the delegate, kept free of the reads so a cancel
+  // comes through while one blocks.
+  dispatch_queue_t callbacks;
+  dispatch_queue_t reads;
+  dispatch_group_t loading;
+  // the requests not cancelled nor done, and whether the video went, both
+  // under @synchronized on the loader.
+  NSMutableSet<AVAssetResourceLoadingRequest *> *active;
+  bool stopped;
+}
+@end
+
+static NSError *source_error(void) {
+  return [NSError errorWithDomain:NSURLErrorDomain
+                             code:NSURLErrorCannotLoadFromNetwork
+                         userInfo:nil];
+}
+
+// the uti of a media type such as video/mp4, else of the url's extension. a
+// vague one as application/octet-stream maps to plain data, which avfoundation
+// refuses to play.
+static NSString *source_uti(const char *mime, NSURL *url) {
+  NSString *type = [ns_str(mime) componentsSeparatedByString:@";"].firstObject;
+  UTType *uti = nil;
+
+  type = [type
+    stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+
+  if (type.length > 0) {
+    uti = [UTType typeWithMIMEType:type.lowercaseString];
+  }
+
+  if (![uti conformsToType:UTTypeAudiovisualContent] &&
+      url.pathExtension.length > 0) {
+    uti = [UTType typeWithFilenameExtension:url.pathExtension];
+  }
+
+  return [uti conformsToType:UTTypeAudiovisualContent]
+           ? uti.identifier
+           : UTTypeMPEG4Movie.identifier;
+}
+
+@implementation CivueVideoLoader
+
+- (bool)isActive:(AVAssetResourceLoadingRequest *)request {
+  @synchronized(self) {
+    return !stopped && [active containsObject:request];
+  }
+}
+
+// false when the request failed.
+- (bool)describe:(AVAssetResourceLoadingRequest *)request
+            info:(AVAssetResourceLoadingContentInformationRequest *)info {
+  u64 size = 0;
+  char type[CIVUE_VIDEO_TYPE_MAX] = {};
+
+  if (!source.describe(source.ctx, file, &size, type)) {
+    if ([self isActive:request]) {
+      [request finishLoadingWithError:source_error()];
+    }
+
+    return false;
+  }
+
+  type[CIVUE_VIDEO_TYPE_MAX - 1] = 0;
+  info.contentType = source_uti(type, request.request.URL);
+  info.contentLength = (long long)size;
+  info.byteRangeAccessSupported = YES;
+  return true;
+}
+
+// runs on `reads`, true when it went well and is to be finished.
+- (bool)load:(AVAssetResourceLoadingRequest *)request {
+  AVAssetResourceLoadingContentInformationRequest *info =
+    request.contentInformationRequest;
+  AVAssetResourceLoadingDataRequest *data = request.dataRequest;
+
+  if (![self isActive:request]) {
+    return false;
+  }
+
+  if (info && ![self describe:request info:info]) {
+    return false;
+  }
+
+  if (!data) {
+    return true;
+  }
+
+  i64 at = data.currentOffset != 0 ? data.currentOffset : data.requestedOffset;
+  bool to_end = data.requestsAllDataToEndOfResource;
+  i64 left = data.requestedLength - (at - data.requestedOffset);
+
+  while (to_end || left > 0) @autoreleasepool {
+    if (![self isActive:request]) {
+      return false;
+    }
+
+    usize len = to_end ? SOURCE_CHUNK : (usize)MIN(left, (i64)SOURCE_CHUNK);
+    NSMutableData *chunk = [NSMutableData dataWithLength:len];
+    i64 got = source.read(source.ctx, file, (u64)at, chunk.mutableBytes, len);
+
+    if (got < 0) {
+      if ([self isActive:request]) {
+        [request finishLoadingWithError:source_error()];
+      }
+
+      return false;
+    }
+
+    if (got == 0) {
+      break;
+    }
+
+    chunk.length = (usize)got;
+
+    if (![self isActive:request]) {
+      return false;
+    }
+
+    [data respondWithData:chunk];
+    at += got;
+    left -= got;
+  }
+
+  return true;
+}
+
+- (BOOL)resourceLoader:(AVAssetResourceLoader *)loader
+  shouldWaitForLoadingOfRequestedResource:
+    (AVAssetResourceLoadingRequest *)request {
+  if (![request.request.URL.scheme isEqualToString:SOURCE_SCHEME]) {
+    return NO;
+  }
+
+  // entered under the lock so stop never closes the file under a new read.
+  @synchronized(self) {
+    if (stopped) {
+      return NO;
+    }
+
+    [active addObject:request];
+    dispatch_group_enter(loading);
+  }
+
+  dispatch_async(reads, ^{
+    if ([self load:request] && [self isActive:request]) {
+      [request finishLoading];
+    }
+
+    @synchronized(self) {
+      [self->active removeObject:request];
+    }
+
+    dispatch_group_leave(self->loading);
+  });
+
+  return YES;
+}
+
+- (void)resourceLoader:(AVAssetResourceLoader *)loader
+  didCancelLoadingRequest:(AVAssetResourceLoadingRequest *)request {
+  @synchronized(self) {
+    [active removeObject:request];
+  }
+}
+
+// on the main thread as the video goes. the file is closed, and the loader
+// let go, once the last read on it returned.
+- (void)stop {
+  @synchronized(self) {
+    if (stopped) {
+      return;
+    }
+
+    stopped = true;
+  }
+
+  source.stop(source.ctx, file);
+  dispatch_group_notify(loading,
+                        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                          self->source.close(self->source.ctx, self->file);
+                          self->file = nullptr;
+                        });
+}
+
+@end
+
 struct civue_video {
   CivueVideoBox *box;
+  // the app's source behind the item, nil when the system loads it.
+  CivueVideoLoader *loader;
   AVPlayer *player;
   AVPlayerItem *item;
   AVPlayerItemVideoOutput *output;
@@ -51,6 +254,40 @@ static void settle(civue_video *v) {
   civue_window_wake();
 }
 
+// the item that plays `url` through the source, nil when it does not take it.
+static AVPlayerItem *source_item(civue_video *v, NSURL *url, const char *raw,
+                                 const civue_video_source *source) {
+  NSURLComponents *parts = [NSURLComponents componentsWithURL:url
+                                      resolvingAgainstBaseURL:NO];
+
+  parts.scheme = SOURCE_SCHEME;
+
+  NSURL *custom = parts.URL;
+  void *file = custom ? source->open(source->ctx, raw) : nullptr;
+
+  if (!file) {
+    return nil;
+  }
+
+  CivueVideoLoader *loader = [CivueVideoLoader new];
+
+  loader->source = *source;
+  loader->file = file;
+  loader->callbacks =
+    dispatch_queue_create("civue.video.callbacks", DISPATCH_QUEUE_SERIAL);
+  loader->reads =
+    dispatch_queue_create("civue.video.reads", DISPATCH_QUEUE_CONCURRENT);
+  loader->loading = dispatch_group_create();
+  loader->active = [NSMutableSet set];
+
+  AVURLAsset *asset = [AVURLAsset URLAssetWithURL:custom options:nil];
+
+  // the resource loader holds its delegate weakly, the video holds it.
+  [asset.resourceLoader setDelegate:loader queue:loader->callbacks];
+  v->loader = loader;
+  return [AVPlayerItem playerItemWithAsset:asset];
+}
+
 civue_video *civue_video_new(const char *url, const civue_video_options *o) {
   NSURL *at = url ? [NSURL URLWithString:ns_str(url)] : nil;
 
@@ -64,7 +301,14 @@ civue_video *civue_video_new(const char *url, const civue_video_options *o) {
     (id)kCVPixelBufferMetalCompatibilityKey : @YES,
   };
 
-  v->item = [AVPlayerItem playerItemWithURL:at];
+  if (o && o->source) {
+    v->item = source_item(v, at, url, o->source);
+  }
+
+  if (!v->item) {
+    v->item = [AVPlayerItem playerItemWithURL:at];
+  }
+
   v->output =
     [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:pixels];
   [v->item addOutput:v->output];
@@ -117,6 +361,8 @@ void civue_video_free(civue_video *v) {
     return;
   }
 
+  // the reads fail first, then the player lets go of the requests.
+  [v->loader stop];
   v->box->video = nullptr;
   v->box = nil;
   [NSNotificationCenter.defaultCenter removeObserver:v->ended_observer];
@@ -126,6 +372,7 @@ void civue_video_free(civue_video *v) {
   v->player = nil;
   v->output = nil;
   v->item = nil;
+  v->loader = nil;
 
   for (u32 i = 0; i < KEPT; i++) {
     if (v->kept[i]) {
