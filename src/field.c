@@ -31,54 +31,7 @@ static Field *field_of(civue_ui *ui, civue_id id) {
   return civue_memory(ui, id, sizeof(Field), drop_field);
 }
 
-// ---- moving through text ----
-
-static u32 prev_char(const civue_bytes *t, u32 i) {
-  if (!i) {
-    return 0;
-  }
-  i--;
-  while (i > 0 && (t->v[i] & 0xc0) == 0x80) {
-    i--;
-  }
-  return i;
-}
-
-static u32 next_char(const civue_bytes *t, u32 i) {
-  if (i >= t->len) {
-    return t->len;
-  }
-  i++;
-  while (i < t->len && (t->v[i] & 0xc0) == 0x80) {
-    i++;
-  }
-  return i;
-}
-
-static bool word_byte(u8 c) {
-  return c >= 0x80 || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
-         (c >= 'A' && c <= 'Z') || c == '_';
-}
-
-static u32 word_left(const civue_bytes *t, u32 i) {
-  while (i > 0 && !word_byte(t->v[prev_char(t, i)])) {
-    i = prev_char(t, i);
-  }
-  while (i > 0 && word_byte(t->v[prev_char(t, i)])) {
-    i = prev_char(t, i);
-  }
-  return i;
-}
-
-static u32 word_right(const civue_bytes *t, u32 i) {
-  while (i < t->len && !word_byte(t->v[i])) {
-    i = next_char(t, i);
-  }
-  while (i < t->len && word_byte(t->v[i])) {
-    i = next_char(t, i);
-  }
-  return i;
-}
+// ---- the selection ----
 
 static u32 sel_lo(const Field *f) {
   return MIN(f->caret, f->anchor);
@@ -98,13 +51,6 @@ static void replace(Field *f, const char *s, usize n) {
   vec_free(&f->text);
   f->text = out;
   f->caret = f->anchor = lo + (u32)n;
-}
-
-static void move(Field *f, u32 to, bool select) {
-  f->caret = to;
-  if (!select) {
-    f->anchor = to;
-  }
 }
 
 // ---- layout queries ----
@@ -359,178 +305,195 @@ static void paint_inlays(civue_ui *ui, const View *v, const u8 *text,
 
 typedef struct {
   bool changed, submitted, touched;
+  // where a mac's home, end and page keys scroll the view, the caret left
+  // where it is: -2 to the top, 2 to the bottom, -1 and 1 by a page.
+  i8 scroll;
 } Edit;
+
+// what a move through the field goes by.
+typedef struct {
+  Field *f;
+  const View *v;
+  const civue_text_block *b;
+  bool multiline, secret;
+  f32 page;
+} Lines;
+
+static u32 paragraph_of(const civue_bytes *t, u32 at) {
+  while (at > 0 && t->v[at - 1] != '\n') {
+    at--;
+  }
+  return at;
+}
+
+static u32 field_stop(void *ctx, civue__edit e, u32 at) {
+  Lines *c = ctx;
+  Field *f = c->f;
+  const View *v = c->v;
+  const civue_text_block *b = c->b;
+  const char *s = (const char *)f->text.v;
+  u32 n = (u32)f->text.len;
+  // a secret is one word.
+  if (c->secret && e.unit == EDIT_WORD) {
+    e.unit = EDIT_DOC_EDGE;
+  }
+  if (!b->nlines) {
+    return civue__edit_stop(s, n, e, at);
+  }
+  u32 cl;
+  f32 cx = civue_text_caret_x(b, shown_at(v, at), &cl);
+  switch (e.unit) {
+    case EDIT_LINE_EDGE: {
+      if (!e.forward) {
+        return text_at(v, b->lines[cl].start);
+      }
+      u32 end = b->lines[cl].end;
+      // a wrapped line ends before its trailing space.
+      if (cl + 1 < b->nlines && end > b->lines[cl].start &&
+          (v->s[end - 1] == ' ' || v->s[end - 1] == '\n')) {
+        end--;
+      }
+      return text_at(v, end);
+    }
+    case EDIT_LINE:
+    case EDIT_PAGE:
+    case EDIT_PARAGRAPH:
+      break;
+    default:
+      return civue__edit_stop(s, n, e, at);
+  }
+  if (!c->multiline) {
+    return civue__edit_past_edge(e, at, n);
+  }
+  if (f->goal < 0) {
+    f->goal = cx;
+  }
+  u32 line = cl;
+  if (e.unit == EDIT_PAGE) {
+    f32 y = b->lines[cl].top + (e.forward ? c->page : -c->page);
+    line = line_at(b, y + line_height(b) / 2);
+  }
+  else if (e.forward ? cl + 1 < b->nlines : cl > 0) {
+    line = e.forward ? cl + 1 : cl - 1;
+  }
+  if (line == cl) {
+    return civue__edit_past_edge(e, at, n);
+  }
+  u32 to = text_at(v, nearest_on_line(b, line, f->goal));
+  // by paragraph, blink goes on line by line until it leaves the caret's.
+  u32 para = paragraph_of(&f->text, at);
+  while (e.unit == EDIT_PARAGRAPH && paragraph_of(&f->text, to) == para &&
+         (e.forward ? line + 1 < b->nlines : line > 0)) {
+    line = e.forward ? line + 1 : line - 1;
+    to = text_at(v, nearest_on_line(b, line, f->goal));
+  }
+  return to;
+}
+
+// pasted text in, without its control characters. text areas keep newlines.
+static void insert_clean(Field *f, const char *s, usize n, bool multiline) {
+  civue_bytes clean = {};
+  for (usize i = 0; i < n; i++) {
+    if ((u8)s[i] >= 0x20 || (multiline && s[i] == '\n')) {
+      vec_push(&clean, (u8)s[i]);
+    }
+  }
+  replace(f, (const char *)clean.v, clean.len);
+  vec_free(&clean);
+}
 
 static void key(Field *f, const View *v, const civue_key_press *k,
                 const civue_text_block *b, bool multiline, bool secret,
-                Edit *e) {
-  bool shift = k->mods & CIVUE_MOD_SHIFT, word = k->mods & CIVUE_MOD_ALT,
-       line = k->mods & CIVUE_MOD_CMD, command = k->mods & CIVUE_MOD_CMD;
+                f32 page, Edit *e) {
+  civue__edit ed = civue__edit_of(k->key, k->mods);
   const civue_bytes *t = &f->text;
-  e->touched = true;
+  const char *s = (const char *)t->v;
+  Lines lines = {f, v, b, multiline, secret, page};
   u32 lo = sel_lo(f), hi = sel_hi(f);
-  // a secret has no words to move by, and is never copied out.
-  if (secret && (word || line)) {
-    switch (k->key) {
-      case CIVUE_KEY_LEFT:
-        move(f, 0, shift);
-        return;
-      case CIVUE_KEY_RIGHT:
-        move(f, t->len, shift);
-        return;
-      case CIVUE_KEY_BACKSPACE:
-      case CIVUE_KEY_DELETE:
-        if (lo == hi) {
-          f->anchor = k->key == CIVUE_KEY_BACKSPACE ? 0 : t->len;
-        }
-        replace(f, "", 0);
-        e->changed = true;
-        return;
-    }
-  }
-  if (secret && command && (k->key == 'c' || k->key == 'x')) {
-    return;
-  }
+  e->touched |= ed.op != EDIT_SCROLL;
   // what this key changes, apart from what the ones before it did.
   bool changed = e->changed;
   e->changed = false;
-  bool vertical = false;
-  u32 cl;
-  f32 cx = civue_text_caret_x(b, shown_at(v, f->caret), &cl);
-  u32 line_start = b->nlines ? text_at(v, b->lines[cl].start) : 0;
   u32 was = f->caret;
-  switch (k->key) {
-    case CIVUE_KEY_LEFT:
-      if (line) {
-        move(f, line_start, shift);
-      }
-      else if (word) {
-        move(f, word_left(t, f->caret), shift);
-      }
-      else if (!shift && lo != hi) {
-        move(f, lo, false);
-      }
-      else {
-        move(f, prev_char(t, f->caret), shift);
-      }
+  if (k->key == CIVUE_KEY_ENTER) {
+    if (multiline) {
+      replace(f, "\n", 1);
+      e->changed = true;
+    }
+    else {
+      e->submitted = true;
+    }
+  }
+  switch (ed.op) {
+    case EDIT_NONE:
       break;
-    case CIVUE_KEY_RIGHT:
-      if (line) {
-        u32 end = b->nlines ? b->lines[cl].end : v->n;
-        // a wrapped line ends before its trailing space.
-        if (cl + 1 < b->nlines && end > b->lines[cl].start &&
-            (v->s[end - 1] == ' ' || v->s[end - 1] == '\n')) {
-          end--;
-        }
-        move(f, b->nlines ? text_at(v, end) : t->len, shift);
-      }
-      else if (word) {
-        move(f, word_right(t, f->caret), shift);
-      }
-      else if (!shift && lo != hi) {
-        move(f, hi, false);
-      }
-      else {
-        move(f, next_char(t, f->caret), shift);
-      }
+    case EDIT_MOVE:
+      civue__edit_move(ed, &f->anchor, &f->caret, field_stop, &lines);
       break;
-    case CIVUE_KEY_UP:
-    case CIVUE_KEY_DOWN:
-      if (multiline) {
-        vertical = true;
-        if (f->goal < 0) {
-          f->goal = cx;
-        }
-        bool up = k->key == CIVUE_KEY_UP;
-        if (up && cl == 0) {
-          move(f, 0, shift);
-        }
-        else if (!up && cl + 1 >= b->nlines) {
-          move(f, t->len, shift);
-        }
-        else {
-          move(f, text_at(v, nearest_on_line(b, up ? cl - 1 : cl + 1, f->goal)),
-               shift);
-        }
+    case EDIT_DELETE: {
+      u32 from, to;
+      civue__edit_span(ed, f->anchor, f->caret, s, t->len, field_stop, &lines,
+                       &from, &to);
+      from = snap(v, from, false);
+      to = snap(v, to, true);
+      if (ed.kill && !secret) {
+        civue__edit_kill(s + from, to - from);
       }
-      else {
-        move(f, k->key == CIVUE_KEY_UP ? 0 : t->len, shift);
-      }
-      break;
-    case CIVUE_KEY_HOME:
-      move(f, 0, shift);
-      break;
-    case CIVUE_KEY_END:
-      move(f, t->len, shift);
-      break;
-    case CIVUE_KEY_BACKSPACE:
-      if (lo == hi) {
-        if (line) {
-          f->anchor = line_start;
-        }
-        else if (word) {
-          f->anchor = word_left(t, f->caret);
-        }
-        else {
-          f->anchor = prev_char(t, f->caret);
-        }
-        f->anchor = snap(v, f->anchor, false);
-      }
+      f->anchor = from, f->caret = to;
       replace(f, "", 0);
       e->changed = true;
       break;
-    case CIVUE_KEY_DELETE:
-      if (lo == hi) {
-        f->anchor = word ? word_right(t, f->caret) : next_char(t, f->caret);
-        f->anchor = snap(v, f->anchor, true);
-      }
-      replace(f, "", 0);
-      e->changed = true;
+    }
+    case EDIT_SCROLL:
+      e->scroll =
+        (i8)((ed.unit == EDIT_DOC_EDGE ? 2 : 1) * (ed.forward ? 1 : -1));
       break;
-    case CIVUE_KEY_ENTER:
-      if (multiline) {
-        replace(f, "\n", 1);
-        e->changed = true;
-      }
-      else {
-        e->submitted = true;
-      }
+    case EDIT_SELECT_ALL:
+      f->anchor = 0, f->caret = t->len;
       break;
-    case 'a':
-      if (command) {
-        f->anchor = 0, f->caret = t->len;
-      }
-      break;
-    case 'c':
-    case 'x':
-      if (command && lo != hi) {
-        civue_clipboard_set_text((const char *)t->v + lo, hi - lo);
-        if (k->key == 'x') {
+    case EDIT_COPY:
+    case EDIT_CUT:
+      // a secret is never copied out.
+      if (!secret && lo != hi) {
+        civue_clipboard_set_text(s + lo, hi - lo);
+        if (ed.op == EDIT_CUT) {
           replace(f, "", 0);
           e->changed = true;
         }
       }
       break;
-    case 'v':
-      if (command) {
-        char *s = civue_clipboard_text();
-        if (s) {
-          // control characters are dropped, newlines kept by text areas.
-          civue_bytes clean = {};
-          for (char *c = s; *c; c++) {
-            if ((u8)*c >= 0x20 || (multiline && *c == '\n')) {
-              vec_push(&clean, (u8)*c);
-            }
-          }
-          replace(f, (const char *)clean.v, clean.len);
-          vec_free(&clean);
-          free(s);
-          e->changed = true;
-        }
+    case EDIT_PASTE: {
+      char *p = civue_clipboard_text();
+      if (p) {
+        insert_clean(f, p, strlen(p), multiline);
+        free(p);
+        e->changed = true;
       }
       break;
+    }
+    case EDIT_YANK: {
+      usize n;
+      const char *y = civue__edit_killed(&n);
+      if (n) {
+        insert_clean(f, y, n, multiline);
+        e->changed = true;
+      }
+      break;
+    }
+    case EDIT_TRANSPOSE: {
+      civue_bytes out = {};
+      u32 from, to;
+      if (lo == hi &&
+          civue__edit_transpose(s, t->len, f->caret, &from, &to, &out)) {
+        f->anchor = from, f->caret = to;
+        replace(f, (const char *)out.v, out.len);
+        e->changed = true;
+      }
+      vec_free(&out);
+      break;
+    }
   }
-  if (!vertical) {
+  if (!civue__edit_vertical(ed)) {
     f->goal = -1;
   }
   // the line a last newline makes reaches past the text.
@@ -675,7 +638,7 @@ static civue_field_response edit_field(civue_ui *ui, civue_id id, civue_rect r,
     }
   }
   vec_each(&in->keys, k) {
-    key(f, &view, k, b, multiline, secret, &e);
+    key(f, &view, k, b, multiline, secret, (f32)rect_h(r), &e);
     LAYOUT_TEXT();
   }
   if (in->text.len) {
@@ -718,7 +681,14 @@ static civue_field_response edit_field(civue_ui *ui, civue_id id, civue_rect r,
     // the wheel alone leaves the caret out of view, but not what is being
     // composed.
     bool moved = e.touched || f->follow || in->preedit.len;
-    if (e.touched && resp.dragging) {
+    if (e.scroll) {
+      f32 bottom = fmaxf(b->height + 8 - view_h, 0);
+      f32 to = e.scroll == -2  ? 0
+               : e.scroll == 2 ? bottom
+                               : y + (f32)e.scroll * view_h;
+      civue_set_scroll_y(ui, sid, fminf(fmaxf(to, 0), bottom));
+    }
+    else if (e.touched && resp.dragging) {
       civue_scroll_to(ui, sid, top, top + lh + 8, view_h);
       civue_request_repaint(ui);
     }
@@ -745,6 +715,8 @@ static civue_field_response edit_field(civue_ui *ui, civue_id id, civue_rect r,
   civue_push_clip(ui, area);
   u32 lo = shown_at(&view, sel_lo(f)), hi = shown_at(&view, sel_hi(f));
   if (lo != hi && !in->preedit.len) {
+    // a selected break is lit as wide as a space past its line, chromium's.
+    f32 brk = nbsp_width(ui, style);
     for (u32 l = 0; l < b->nlines; l++) {
       u32 s = MAX(lo, b->lines[l].start), t = MIN(hi, b->lines[l].end);
       // an empty line inside the selection is lit, not the line before the
@@ -758,7 +730,13 @@ static civue_field_response edit_field(civue_ui *ui, civue_id id, civue_rect r,
       f32 x0 = civue_text_caret_x(b, s, &sl);
       f32 x1 = civue_text_caret_x(b, t, &tl);
       if (tl != l) {
-        x1 = b->width;
+        x1 = 0;
+        for (u32 i = 0; i < b->ncarets; i++) {
+          if (b->carets[i].line == l) {
+            x1 = fmaxf(x1, b->carets[i].x);
+          }
+        }
+        x1 += brk;
       }
       if (sl != l) {
         x0 = 0;

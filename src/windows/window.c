@@ -1131,6 +1131,8 @@ static u32 special_key(WPARAM vk) {
       return CIVUE_KEY_PAGE_DOWN;
     case VK_SPACE:
       return CIVUE_KEY_SPACE;
+    case VK_INSERT:
+      return CIVUE_KEY_INSERT;
   }
 
   if (vk >= VK_F1 && vk <= VK_F12) {

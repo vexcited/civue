@@ -154,6 +154,88 @@ bool civue__image_decode_frames(const u8 *bytes, usize n, u32 max_pixels,
 bool civue__word_at(const u16 *s, u32 n, u32 at, u32 *from, u32 *to);
 
 /* ========================================================================== */
+/* editing text by keys, with the bindings of chromium on each system.        */
+/* ========================================================================== */
+
+// where the character after `at` ends, and the one before it starts: what
+// reads as one, marks and joined pictures with it.
+u32 civue__char_next(const char *s, usize n, u32 at);
+u32 civue__char_prev(const char *s, usize n, u32 at);
+// where a backspace at `at` erases from: a letter loses its last mark only.
+u32 civue__char_erased(const char *s, usize n, u32 at);
+// where blink's word moves stop past and before `at`. windows goes on over
+// the spaces after a word.
+u32 civue__word_next(const char *s, usize n, u32 at, bool skip_spaces);
+u32 civue__word_prev(const char *s, usize n, u32 at);
+
+typedef enum : u8 {
+  EDIT_NONE,
+  EDIT_MOVE,
+  EDIT_DELETE,
+  // the view goes to an edge or by a page and the caret stays, a mac's.
+  EDIT_SCROLL,
+  EDIT_SELECT_ALL,
+  EDIT_COPY,
+  EDIT_CUT,
+  EDIT_PASTE,
+  // what the last kill took goes in.
+  EDIT_YANK,
+  // the characters around the caret swap.
+  EDIT_TRANSPOSE,
+} civue__edit_op;
+
+typedef enum : u8 {
+  EDIT_CHAR,
+  EDIT_WORD,
+  EDIT_LINE,
+  EDIT_PAGE,
+  // lines on at the same x until another paragraph.
+  EDIT_PARAGRAPH,
+  EDIT_LINE_EDGE,
+  EDIT_PARAGRAPH_EDGE,
+  // the edge of the paragraph, the one before or after when at it.
+  EDIT_NEXT_PARAGRAPH_EDGE,
+  EDIT_DOC_EDGE,
+} civue__edit_unit;
+
+typedef struct {
+  civue__edit_op op;
+  civue__edit_unit unit;
+  bool forward, extend;
+  // what it deletes goes to the kill buffer.
+  bool kill;
+} civue__edit;
+
+// what key `key` with `mods` held does to text being edited.
+civue__edit civue__edit_of(u32 key, u8 mods);
+
+static inline bool civue__edit_vertical(civue__edit e) {
+  return e.op == EDIT_MOVE && (e.unit == EDIT_LINE || e.unit == EDIT_PAGE ||
+                               e.unit == EDIT_PARAGRAPH);
+}
+
+// where an editor's move from `at` stops. its lines are its layout's, the
+// rest goes to civue__edit_stop.
+typedef u32 civue__edit_stops(void *ctx, civue__edit e, u32 at);
+
+u32 civue__edit_stop(const char *s, usize n, civue__edit e, u32 at);
+// where a move up or down past the first or last line goes.
+u32 civue__edit_past_edge(civue__edit e, u32 at, usize n);
+// the caret moved by `e`, the selection with it when extending.
+void civue__edit_move(civue__edit e, u32 *anchor, u32 *focus,
+                      civue__edit_stops *stop, void *ctx);
+// the bytes a delete by `e` takes.
+void civue__edit_span(civue__edit e, u32 anchor, u32 focus, const char *s,
+                      usize n, civue__edit_stops *stop, void *ctx, u32 *from,
+                      u32 *to);
+// what a mac's kills took, for its yank.
+void civue__edit_kill(const char *s, usize n);
+const char *civue__edit_killed(usize *n);
+// the two characters a transpose at `at` swaps, and them swapped.
+bool civue__edit_transpose(const char *s, usize n, u32 at, u32 *from, u32 *to,
+                           civue_bytes *out);
+
+/* ========================================================================== */
 /* maps, hashing and text.                                                    */
 /* ========================================================================== */
 

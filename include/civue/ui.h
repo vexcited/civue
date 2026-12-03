@@ -67,6 +67,7 @@ enum : uint32_t {
   CIVUE_KEY_SPACE,
   CIVUE_KEY_F1,
   CIVUE_KEY_F12 = CIVUE_KEY_F1 + 11,
+  CIVUE_KEY_INSERT,
 };
 
 typedef struct {

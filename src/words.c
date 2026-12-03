@@ -2,6 +2,8 @@
 
 #include <civue/text.h>
 
+#include <ctype.h>
+
 /* ========================================================================== */
 /* words, the segments of unicode's UAX #29 as ICU cuts them, which is what   */
 /* chromium selects by: letters, digits and underscores run on, spaces run    */
@@ -409,4 +411,305 @@ void civue_text_drag(const civue_text_grip *g, const char *s, size_t n,
     *anchor = MIN(g->from, (u32)n);
     *focus = to;
   }
+}
+
+/* ========================================================================== */
+/* moving by keys, as blink does: a character is what reads as one, a word  */
+/* ends where its segments of UAX #29 change from letters to the rest.       */
+/* ========================================================================== */
+
+// the code point that ends before byte `i`, its start in `*at`.
+static u32 code_before(const char *s, u32 i, u32 *at) {
+  u32 j = i - 1;
+
+  while (j > 0 && ((u8)s[j] & 0xc0) == 0x80) {
+    j--;
+  }
+
+  usize k = j;
+  *at = j;
+  return civue_utf8_next(s, i, &k);
+}
+
+static u32 code_at(const char *s, usize n, u32 i) {
+  usize k = i;
+  return civue_utf8_next(s, n, &k);
+}
+
+// where the character that starts at `i` ends: a letter and its marks, a
+// sequence of pictures joined, a flag.
+static u32 cluster_end(const char *s, usize n, u32 i) {
+  usize at = i;
+  bool joined;
+  Kind k = take(s, n, &at, &joined);
+
+  while (at < n) {
+    usize next = at;
+    bool joins_next;
+    Kind then = take(s, n, &next, &joins_next);
+
+    if (k == PICTURE && joined && then == PICTURE) {
+      joined = joins_next;
+      at = next;
+    }
+    else if (k == FLAG && then == FLAG) {
+      at = next;
+      break;
+    }
+    else {
+      break;
+    }
+  }
+
+  return (u32)at;
+}
+
+// where the character that ends at `i` starts. none spans lines, so they
+// are walked from the start of its line.
+static u32 cluster_start(const char *s, u32 i) {
+  u32 at = i - 1;
+
+  if (s[at] == '\n') {
+    return at;
+  }
+
+  while (at > 0 && s[at - 1] != '\n') {
+    at--;
+  }
+
+  for (u32 end; (end = cluster_end(s, i, at)) < i;) {
+    at = end;
+  }
+
+  return at;
+}
+
+uint32_t civue__char_next(const char *s, size_t n, uint32_t at) {
+  return at >= n ? (u32)n : cluster_end(s, n, at);
+}
+
+uint32_t civue__char_prev(const char *s, size_t n, uint32_t at) {
+  return at ? cluster_start(s, MIN(at, (u32)n)) : 0;
+}
+
+uint32_t civue__char_erased(const char *s, size_t n, uint32_t at) {
+  at = MIN(at, (u32)n);
+
+  if (!at) {
+    return 0;
+  }
+
+  u32 from = cluster_start(s, at), last;
+
+  code_before(s, at, &last);
+
+  // a picture, a flag, a keycap or what a selector or a joiner makes goes
+  // whole. a letter loses its last mark only, as blink's backspace does.
+  bool whole = false;
+
+  for (usize i = from; i < at;) {
+    u32 c = civue_utf8_next(s, at, &i);
+    Kind k = kind_of(c);
+
+    whole |= k == PICTURE || k == FLAG || k == JOINER || c == 0x20e3 ||
+             (c >= 0xfe00 && c <= 0xfe0f) || (c >= 0xe0100 && c <= 0xe01ef);
+  }
+
+  return whole ? from : last;
+}
+
+typedef enum : u8 {
+  SPACING,
+  BREAK,
+  PUNCT,
+  ALNUM,
+  // a symbol or a picture: a word of its own, neither of the two above.
+  SIGN,
+} Class;
+
+static Class class_of(u32 c) {
+  if (c == '\n') {
+    return BREAK;
+  }
+
+  if (c == '\t') {
+    return SPACING;
+  }
+
+  if (c < 0x80) {
+    if (isalnum((int)c)) {
+      return ALNUM;
+    }
+
+    // unicode's punctuation, the other signs of ascii being symbols.
+    return c > ' ' && strchr("!\"#%&'()*,-./:;?@[\\]_{}", (int)c) ? PUNCT
+           : c > ' '                                              ? SIGN
+                                                                  : SPACING;
+  }
+
+  switch (kind_of(c)) {
+    case SPACE:
+      return SPACING;
+    case LETTER:
+    case DIGIT:
+    case HANGUL:
+    case KANA_KANJI:
+    case COMPLEX:
+      return ALNUM;
+    case PICTURE:
+    case FLAG:
+      return SIGN;
+    default:
+      break;
+  }
+
+  // latin-1's signs, currencies, letterlike signs, arrows and shapes are
+  // symbols.
+  if ((c >= 0xa2 && c <= 0xa6) || c == 0xa8 || c == 0xa9 || c == 0xac ||
+      (c >= 0xae && c <= 0xb1) || c == 0xb4 || c == 0xb8 || c == 0xd7 ||
+      c == 0xf7 || (c >= 0x20a0 && c <= 0x20cf) ||
+      (c >= 0x2100 && c <= 0x2bff)) {
+    return SIGN;
+  }
+
+  return PUNCT;
+}
+
+static Class class_after(const char *s, usize n, u32 i) {
+  return class_of(code_at(s, n, i));
+}
+
+static Class class_before(const char *s, u32 i) {
+  u32 at;
+  return class_of(code_before(s, i, &at));
+}
+
+// where the segment that starts at `i` ends, a run written without spaces
+// cut to the word a dictionary finds at its start.
+static u32 boundary_after(const char *s, usize n, u32 i) {
+  if (s[i] == '\n') {
+    return i + 1;
+  }
+
+  u32 end = i;
+
+  while (end < n && s[end] != '\n') {
+    end++;
+  }
+
+  u32 from = i, to = (u32)segment_end(s, end, i);
+
+  dictionary_word(s, i, false, &from, &to);
+  return to > i ? to : (u32)segment_end(s, end, i);
+}
+
+// the first boundary of segments past `at`.
+static u32 boundary_past(const char *s, usize n, u32 at) {
+  if (s[at] == '\n') {
+    return at + 1;
+  }
+
+  u32 i = at;
+
+  while (i > 0 && s[i - 1] != '\n') {
+    i--;
+  }
+
+  while (i <= at) {
+    i = boundary_after(s, n, i);
+  }
+
+  return i;
+}
+
+// the last boundary of segments before `at`.
+static u32 boundary_before(const char *s, usize n, u32 at) {
+  if (s[at - 1] == '\n') {
+    return at - 1;
+  }
+
+  u32 i = at - 1;
+
+  while (i > 0 && s[i - 1] != '\n') {
+    i--;
+  }
+
+  u32 last = i;
+
+  while (i < at) {
+    last = i;
+    i = boundary_after(s, n, i);
+  }
+
+  return last;
+}
+
+static u32 skip_spaces(const char *s, usize n, u32 i, bool skip) {
+  while (skip && i < n && class_after(s, n, i) == SPACING) {
+    i = cluster_end(s, n, i);
+  }
+
+  return i;
+}
+
+uint32_t civue__word_next(const char *s, size_t n, uint32_t at,
+                          bool skip_spaces_after) {
+  if (at >= n) {
+    return (u32)n;
+  }
+
+  for (u32 b = boundary_past(s, n, at); b < n; b = boundary_after(s, n, b)) {
+    Class before = class_before(s, b), after = class_after(s, n, b);
+
+    if (before == BREAK) {
+      return skip_spaces(s, n, b, skip_spaces_after);
+    }
+
+    // a run of punctuation is one word, but one right after letters ends
+    // them.
+    if (after == PUNCT) {
+      if (before == ALNUM) {
+        return skip_spaces(s, n, b, skip_spaces_after);
+      }
+
+      continue;
+    }
+
+    if (before != SPACING || (skip_spaces_after && after != SPACING)) {
+      return skip_spaces(s, n, b, skip_spaces_after);
+    }
+  }
+
+  return (u32)n;
+}
+
+uint32_t civue__word_prev(const char *s, size_t n, uint32_t at) {
+  at = MIN(at, (u32)n);
+
+  i64 punct = -1;
+
+  for (u32 b = at; b > 0;) {
+    b = boundary_before(s, n, b);
+
+    Class after = class_after(s, n, b);
+
+    if (after == PUNCT) {
+      if (b > 0 && class_before(s, b) == ALNUM) {
+        return b;
+      }
+
+      punct = b;
+      continue;
+    }
+
+    if (punct >= 0) {
+      return (u32)punct;
+    }
+
+    if (after != SPACING) {
+      return b;
+    }
+  }
+
+  return 0;
 }

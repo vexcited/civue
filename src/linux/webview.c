@@ -698,6 +698,8 @@ static guint keyval_of(u32 key) {
       return WPE_KEY_Page_Down;
     case CIVUE_KEY_SPACE:
       return WPE_KEY_space;
+    case CIVUE_KEY_INSERT:
+      return WPE_KEY_Insert;
     default:
       break;
   }

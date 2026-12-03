@@ -1593,6 +1593,9 @@ static u32 special_key(xkb_keysym_t s) {
       return CIVUE_KEY_PAGE_DOWN;
     case XKB_KEY_space:
       return CIVUE_KEY_SPACE;
+    case XKB_KEY_Insert:
+    case XKB_KEY_KP_Insert:
+      return CIVUE_KEY_INSERT;
   }
   if (s >= XKB_KEY_F1 && s <= XKB_KEY_F12) {
     return CIVUE_KEY_F1 + (s - XKB_KEY_F1);

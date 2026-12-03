@@ -351,41 +351,6 @@ static u32 prev_char(const civue_bytes *t, u32 i) {
   return i;
 }
 
-static u32 next_char(const civue_bytes *t, u32 i) {
-  if (i >= t->len) {
-    return t->len;
-  }
-  i++;
-  while (i < t->len && (t->v[i] & 0xc0) == 0x80) {
-    i++;
-  }
-  return i;
-}
-
-static bool word_byte(u8 c) {
-  return c >= 0x80 || isalnum(c);
-}
-
-static u32 word_left(const civue_bytes *t, u32 i) {
-  while (i > 0 && !word_byte(t->v[prev_char(t, i)])) {
-    i = prev_char(t, i);
-  }
-  while (i > 0 && word_byte(t->v[prev_char(t, i)])) {
-    i = prev_char(t, i);
-  }
-  return i;
-}
-
-static u32 word_right(const civue_bytes *t, u32 i) {
-  while (i < t->len && !word_byte(t->v[i])) {
-    i = next_char(t, i);
-  }
-  while (i < t->len && word_byte(t->v[i])) {
-    i = next_char(t, i);
-  }
-  return i;
-}
-
 // ---- where bytes and points are ----
 
 static f32 text_caret_x(const civue_text_block *b, u32 byte) {
@@ -665,183 +630,204 @@ static bool act_block(civue_rich_doc *d, Editing *st, civue_rich_block kind) {
   return true;
 }
 
+typedef struct {
+  const civue_rich_doc *d;
+  const civue_rich_lay *l;
+  Editing *st;
+} Lines;
+
+// the byte a line up or down from `at` keeps to the goal's x at, `at`
+// itself past the first or last line.
+static u32 line_step(const Lines *c, u32 at, bool down) {
+  civue_vec2 p = caret_pos(c->d, c->l, at);
+  f32 line = c->l->boxes.v[block_at(c->d, at)].line;
+  f32 y = (f32)p.y + (down ? line + 1 : -1);
+  if (y < 0 || y > c->l->height) {
+    return at;
+  }
+  return hit(c->l, v2(c->st->goal, y));
+}
+
+static u32 rich_stop(void *ctx, civue__edit e, u32 at) {
+  Lines *c = ctx;
+  const civue_bytes *t = &c->d->text;
+  const char *s = (const char *)t->v;
+  switch (e.unit) {
+    case EDIT_LINE_EDGE: {
+      civue_vec2 p = caret_pos(c->d, c->l, at);
+      u32 to = hit(c->l, v2(e.forward ? INFINITY : -INFINITY, p.y));
+      // a wrapped line's end is before the space it breaks at.
+      if (e.forward && to > at && caret_pos(c->d, c->l, to).y != p.y) {
+        to = prev_char(t, to);
+      }
+      return to;
+    }
+    case EDIT_LINE:
+    case EDIT_PARAGRAPH:
+      break;
+    default:
+      // with no view of its own, a page is all of it.
+      return civue__edit_stop(s, t->len, e, at);
+  }
+  if (c->st->goal < 0) {
+    c->st->goal = (f32)caret_pos(c->d, c->l, at).x;
+  }
+  u32 to = line_step(c, at, e.forward);
+  if (to == at) {
+    return civue__edit_past_edge(e, at, t->len);
+  }
+  // by paragraph, blink goes on line by line until it leaves the caret's.
+  for (u32 b = block_at(c->d, at), next;
+       e.unit == EDIT_PARAGRAPH && block_at(c->d, to) == b &&
+       (next = line_step(c, to, e.forward)) != to;) {
+    to = next;
+  }
+  return to;
+}
+
 // a key of the editor, true when it changed the doc.
 static bool edit_key(civue_rich_doc *d, Editing *st, const civue_rich_lay *l,
                      const civue_key_press *k, bool *touched) {
-  bool shift = k->mods & CIVUE_MOD_SHIFT, word = k->mods & CIVUE_MOD_ALT,
-       line = k->mods & CIVUE_MOD_CMD, command = k->mods & CIVUE_MOD_CMD;
+  bool shift = k->mods & CIVUE_MOD_SHIFT, alt = k->mods & CIVUE_MOD_ALT,
+       command =
+         (k->mods & ~(CIVUE_MOD_SHIFT | CIVUE_MOD_ALT)) == CIVUE_MOD_CMD;
   const civue_bytes *t = &d->text;
+  const char *s = (const char *)t->v;
   u32 lo = MIN(st->anchor, st->focus), hi = MAX(st->anchor, st->focus);
-  bool changed = false, vertical = false;
-  u32 bs, be;
-  block_span(d, block_at(d, st->focus), &bs, &be);
-  *touched = true;
-  switch (k->key) {
-    case CIVUE_KEY_LEFT:
-      st->pending = -1;
-      move_to(st,
-              line                 ? bs
-              : word               ? word_left(t, st->focus)
-              : !shift && lo != hi ? lo
-                                   : prev_char(t, st->focus),
-              shift);
-      break;
-    case CIVUE_KEY_RIGHT:
-      st->pending = -1;
-      move_to(st,
-              line                 ? be
-              : word               ? word_right(t, st->focus)
-              : !shift && lo != hi ? hi
-                                   : next_char(t, st->focus),
-              shift);
-      break;
-    case CIVUE_KEY_UP:
-    case CIVUE_KEY_DOWN: {
-      st->pending = -1;
-      vertical = true;
-      civue_vec2 c = caret_pos(d, l, st->focus);
-      if (st->goal < 0) {
-        st->goal = (f32)c.x;
-      }
-      f32 line = l->boxes.v[block_at(d, st->focus)].line;
-      f32 y = (f32)c.y + (k->key == CIVUE_KEY_UP ? -1 : line + 1);
-      move_to(st,
-              y < 0           ? 0
-              : y > l->height ? t->len
-                              : hit(l, v2(st->goal, y)),
-              shift);
-      break;
-    }
-    case CIVUE_KEY_HOME:
-      move_to(st, 0, shift);
-      break;
-    case CIVUE_KEY_END:
-      move_to(st, t->len, shift);
-      break;
-    case 'a':
-      if (command) {
-        st->anchor = 0, st->focus = t->len;
-      }
-      break;
-    case 'b':
-    case 'i':
-      if (!command) {
-        break;
-      }
-      changed =
-        act_format(d, st, k->key == 'b' ? CIVUE_RICH_BOLD : CIVUE_RICH_ITALIC);
-      break;
-    case 'x':
-    case 'c':
-    case 'u':
-      // shift turns them to format shortcuts, with alt a code block.
-      if (command && shift) {
-        u8 f = k->key == 'x' ? CIVUE_RICH_STRIKE : CIVUE_RICH_CODE;
-        if (k->key == 'u') {
-          st->link_asked = true;
-        }
-        else if (k->key == 'c' && word) {
-          changed = act_block(d, st, CIVUE_RICH_CODE_BLOCK);
-        }
-        else {
-          changed = act_format(d, st, f);
-        }
-        break;
-      }
-      if (!command || k->key == 'u') {
-        break;
-      }
-      if (lo != hi) {
-        civue_clipboard_set_text((const char *)t->v + lo, hi - lo);
-      }
-      if (k->key == 'x' && lo != hi) {
-        civue_rich_delete(d, lo, hi);
-        move_to(st, lo, false);
-        changed = true;
-      }
-      break;
-    case 'v':
-      if (!command) {
-        break;
-      }
-      {
-        char *s = civue_clipboard_text();
-        if (!s) {
-          break;
-        }
-        // control characters are dropped, newlines kept for blocks.
-        civue_bytes clean = {};
-        for (const char *c = s; *c; c++) {
-          if (*c == '\r' && c[1] == '\n') {
-            continue;
-          }
-          if ((u8)*c >= 0x20 || *c == '\n') {
-            vec_push(&clean, (u8)*c);
-          }
-        }
-        u8 f = typed_fmt(d, lo);
-        civue_rich_delete(d, lo, hi);
-        civue_rich_insert(d, lo, (const char *)clean.v, clean.len, f);
-        move_to(st, lo + clean.len, false);
-        changed = true;
-        vec_free(&clean);
-        free(s);
-      }
-      break;
-    case CIVUE_KEY_ENTER:
-      if (!shift && !st->multiline) {
-        break;
-      }
-      civue_rich_delete(d, lo, hi);
-      {
-        u32 at = lo, b = block_at(d, at), s, e;
-        block_span(d, b, &s, &e);
-        if (d->blocks.v[b] != CIVUE_RICH_PARA && s == e) {
-          // an empty list item leaves the list, figma's.
-          d->blocks.v[b] = CIVUE_RICH_PARA;
-        }
-        else {
-          civue_rich_block kind = d->blocks.v[b];
-          civue_rich_insert(d, at, "\n", 1, 0);
-          // a header's end is followed by a paragraph.
-          d->blocks.v[b + 1] =
-            kind == CIVUE_RICH_H1 && at == e ? CIVUE_RICH_PARA : kind;
-          move_to(st, at + 1, false);
-        }
-      }
-      changed = true;
-      break;
-    case CIVUE_KEY_BACKSPACE:
-      if (lo != hi) {
-        civue_rich_delete(d, lo, hi);
-        move_to(st, lo, false);
-      }
-      else {
-        u32 at = st->focus, b = block_at(d, at);
-        if (at == bs && d->blocks.v[b] != CIVUE_RICH_PARA) {
-          d->blocks.v[b] = CIVUE_RICH_PARA;
-        }
-        else if (at > 0) {
-          u32 from = line   ? (at == bs ? at - 1 : bs)
-                     : word ? word_left(t, at)
-                            : prev_char(t, at);
-          civue_rich_delete(d, from, at);
-          move_to(st, from, false);
-        }
-      }
-      changed = true;
-      break;
-    case CIVUE_KEY_DELETE: {
-      u32 end = lo != hi ? hi : word ? word_right(t, lo) : next_char(t, lo);
-      civue_rich_delete(d, lo, end);
-      move_to(st, lo, false);
-      changed = true;
-      break;
-    }
-    default:
-      break;
+  civue__edit e = civue__edit_of(k->key, k->mods);
+  Lines lines = {d, l, st};
+  bool changed = false;
+  *touched = e.op != EDIT_SCROLL;
+  // the format shortcuts: shift turns copy, cut and u to them, with alt a
+  // code block.
+  if (command && (k->key == 'b' || k->key == 'i') && !shift && !alt) {
+    changed =
+      act_format(d, st, k->key == 'b' ? CIVUE_RICH_BOLD : CIVUE_RICH_ITALIC);
+    e.op = EDIT_NONE;
   }
-  if (!vertical) {
+  else if (command && shift &&
+           (k->key == 'x' || k->key == 'c' || k->key == 'u')) {
+    if (k->key == 'u') {
+      st->link_asked = true;
+    }
+    else if (k->key == 'c' && alt) {
+      changed = act_block(d, st, CIVUE_RICH_CODE_BLOCK);
+    }
+    else {
+      changed =
+        act_format(d, st, k->key == 'x' ? CIVUE_RICH_STRIKE : CIVUE_RICH_CODE);
+    }
+    e.op = EDIT_NONE;
+  }
+  else if (k->key == CIVUE_KEY_ENTER && (shift || st->multiline)) {
+    civue_rich_delete(d, lo, hi);
+    u32 at = lo, b = block_at(d, at), bs, be;
+    block_span(d, b, &bs, &be);
+    if (d->blocks.v[b] != CIVUE_RICH_PARA && bs == be) {
+      // an empty list item leaves the list, figma's.
+      d->blocks.v[b] = CIVUE_RICH_PARA;
+    }
+    else {
+      civue_rich_block kind = d->blocks.v[b];
+      civue_rich_insert(d, at, "\n", 1, 0);
+      // a header's end is followed by a paragraph.
+      d->blocks.v[b + 1] =
+        kind == CIVUE_RICH_H1 && at == be ? CIVUE_RICH_PARA : kind;
+      move_to(st, at + 1, false);
+    }
+    changed = true;
+  }
+  if (e.op != EDIT_NONE && e.op != EDIT_SCROLL) {
+    st->pending = -1;
+  }
+  switch (e.op) {
+    case EDIT_NONE:
+    case EDIT_SCROLL:
+      break;
+    case EDIT_MOVE:
+      civue__edit_move(e, &st->anchor, &st->focus, rich_stop, &lines);
+      break;
+    case EDIT_DELETE: {
+      u32 at = st->focus, b = block_at(d, at), bs, be;
+      block_span(d, b, &bs, &be);
+      // a backspace at the start of a list item or header unformats it.
+      if (lo == hi && !e.forward && at == bs &&
+          d->blocks.v[b] != CIVUE_RICH_PARA) {
+        d->blocks.v[b] = CIVUE_RICH_PARA;
+        changed = true;
+        break;
+      }
+      u32 from, to;
+      civue__edit_span(e, st->anchor, st->focus, s, t->len, rich_stop, &lines,
+                       &from, &to);
+      if (e.kill) {
+        civue__edit_kill(s + from, to - from);
+      }
+      civue_rich_delete(d, from, to);
+      move_to(st, from, false);
+      changed = true;
+      break;
+    }
+    case EDIT_SELECT_ALL:
+      st->anchor = 0, st->focus = t->len;
+      break;
+    case EDIT_COPY:
+    case EDIT_CUT:
+      if (lo == hi) {
+        break;
+      }
+      civue_clipboard_set_text(s + lo, hi - lo);
+      if (e.op == EDIT_CUT) {
+        civue_rich_delete(d, lo, hi);
+        move_to(st, lo, false);
+        changed = true;
+      }
+      break;
+    case EDIT_PASTE:
+    case EDIT_YANK: {
+      char *p = nullptr;
+      usize n = 0;
+      const char *in = e.op == EDIT_PASTE ? (p = civue_clipboard_text())
+                                          : civue__edit_killed(&n);
+      if (!in) {
+        break;
+      }
+      n = p ? strlen(p) : n;
+      // control characters are dropped, newlines kept for blocks.
+      civue_bytes clean = {};
+      for (usize i = 0; i < n; i++) {
+        if (in[i] == '\r' && i + 1 < n && in[i + 1] == '\n') {
+          continue;
+        }
+        if ((u8)in[i] >= 0x20 || in[i] == '\n') {
+          vec_push(&clean, (u8)in[i]);
+        }
+      }
+      u8 f = typed_fmt(d, lo);
+      civue_rich_delete(d, lo, hi);
+      civue_rich_insert(d, lo, (const char *)clean.v, clean.len, f);
+      move_to(st, lo + clean.len, false);
+      changed = true;
+      vec_free(&clean);
+      free(p);
+      break;
+    }
+    case EDIT_TRANSPOSE: {
+      civue_bytes out = {};
+      u32 from, to;
+      if (lo == hi &&
+          civue__edit_transpose(s, t->len, st->focus, &from, &to, &out)) {
+        u8 f = d->fmt.v[from];
+        civue_rich_delete(d, from, to);
+        civue_rich_insert(d, from, (const char *)out.v, out.len, f);
+        move_to(st, to, false);
+        changed = true;
+      }
+      vec_free(&out);
+      break;
+    }
+  }
+  if (!civue__edit_vertical(e)) {
     st->goal = -1;
   }
   return changed;
