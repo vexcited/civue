@@ -655,10 +655,13 @@ static civue_text_block *build(civue_text_system *t, const char *s, usize n,
     hb_glyph_info_t *info = hb_buffer_get_glyph_infos(buf, &ng);
     hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(buf, &ng);
     for (u32 g = 0; g < ng; g++) {
-      vec_push(
-        &shaped,
-        ((Shaped){info[g].codepoint, info[g].cluster, pos[g].x_advance / 64.f,
-                  pos[g].x_offset / 64.f, pos[g].y_offset / 64.f}));
+      // a line break is no glyph, most faces would draw it as a box.
+      u32 c = cps.v[info[g].cluster];
+      bool hidden = c == '\n' || c == '\r' || c == 0x2028;
+      vec_push(&shaped,
+               ((Shaped){hidden ? UINT32_MAX : info[g].codepoint,
+                         info[g].cluster, hidden ? 0 : pos[g].x_advance / 64.f,
+                         pos[g].x_offset / 64.f, pos[g].y_offset / 64.f}));
     }
     r.g1 = shaped.len;
     vec_push(&runs, r);
@@ -788,9 +791,11 @@ static civue_text_block *build(civue_text_system *t, const char *s, usize n,
         if (sh->cluster < r->start || sh->cluster >= r->end) {
           continue;
         }
-        vec_push(&glyphs,
-                 ((civue_glyph){at.v[sh->cluster], r->font, (u16)sh->glyph,
-                                gx + sh->x_offset, y - sh->y_offset}));
+        if (sh->glyph != UINT32_MAX) {
+          vec_push(&glyphs,
+                   ((civue_glyph){at.v[sh->cluster], r->font, (u16)sh->glyph,
+                                  gx + sh->x_offset, y - sh->y_offset}));
+        }
         // the letter spacing after the character's last glyph.
         bool last =
           rtl ? g == r->g0 || shaped.v[g - 1].cluster != sh->cluster
