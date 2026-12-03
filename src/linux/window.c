@@ -3103,6 +3103,7 @@ static void frame() {
   }
   ui->system_dark = W.dark;
   ui->window_focused = W.activated;
+  ui->window_fullscreen = W.fullscreen;
   // overlays may go as far as the screen around a toplevel.
   civue_rect window = rect(0, 0, pw / scale, ph / scale);
   bool probed = W.xdg && W.screen_stale;

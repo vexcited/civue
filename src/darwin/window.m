@@ -876,6 +876,7 @@ static void frame() {
     ui->reduce_motion =
       NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
     ui->window_focused = W.window.keyWindow;
+    ui->window_fullscreen = W.full_screen;
     ui->screen_known = true;
     ui->screen = may_go_outside() ? screen_around(W.window.screen.visibleFrame)
                                   : rect(0, 0, pw / scale, ph / scale);

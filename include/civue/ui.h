@@ -269,6 +269,8 @@ struct civue_ui {
   // the window should start a move from the current press.
   bool drag_window;
   bool toggle_maximize, toggle_fullscreen;
+  // set by the window: it takes the whole screen.
+  bool window_fullscreen;
   // the room kept for the window's buttons at the start of the title bar.
   float titlebar_inset;
   // and at its end, where windows has them.

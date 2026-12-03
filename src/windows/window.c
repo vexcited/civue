@@ -1416,6 +1416,7 @@ static void frame() {
   ui->system_dark = W.system_dark;
   ui->reduce_motion = W.reduce_motion;
   ui->window_focused = W.focused;
+  ui->window_fullscreen = W.fullscreen;
   ui->screen_known = true;
   ui->screen = rect(0, 0, pw / scale, ph / scale);
 
