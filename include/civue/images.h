@@ -60,6 +60,15 @@ typedef enum : uint8_t {
 } civue_fetch_result;
 
 typedef struct {
+  // every frame one after the other, each `width` by `height` of
+  // premultiplied rgba8, rows from the top.
+  uint8_t *rgba;
+  // the seconds each frame shows for.
+  float *delays;
+  uint32_t width, height, count;
+} civue_frames;
+
+typedef struct {
   void *ctx;
   // starts fetching `url` and answers what `cancel` takes, 0 when it could
   // not start. civue_images_fetched is called with `load` once the bytes are
@@ -72,10 +81,17 @@ typedef struct {
   // how many bytes of `url` name its image, for urls ending in a signature
   // that changes while the image does not. the whole url when null.
   size_t (*key_len)(void *ctx, const char *url);
-  // the bytes the app holds for `url` for as long as the images live, which
-  // are read neither from the disk cache nor fetched. null when it has none.
-  // may be null.
+  // the bytes the app holds for `url`, copied before it returns, which are
+  // read neither from the disk cache nor fetched. null when it has none. may
+  // be null.
   const void *(*bytes_of)(void *ctx, const char *url, size_t *len);
+  // the frames of bytes in a format of the app's own, tried before civue's
+  // decoders, from the workers. its longest side is `max_pixels` at most, or
+  // the app's choice when 0. the first frame alone when `max_bytes` is 0,
+  // else every one in that many bytes at most, from malloc. false for bytes
+  // that are not of it. may be null.
+  bool (*decode)(void *ctx, const void *bytes, size_t len,
+                 uint32_t max_pixels, size_t max_bytes, civue_frames *out);
   // the name the disk cache is filed under in the user's caches, the app's.
   // no disk cache when null.
   const char *disk_name;
@@ -112,15 +128,6 @@ civue_image_info civue_images_get(civue_images *im, civue_ui *ui,
 civue_image_info civue_images_get_animated(civue_images *im, civue_ui *ui,
                                            const char *url,
                                            uint32_t max_pixels);
-
-typedef struct {
-  // every frame one after the other, each `width` by `height` of
-  // premultiplied rgba8, rows from the top.
-  uint8_t *rgba;
-  // the seconds each frame shows for.
-  float *delays;
-  uint32_t width, height, count;
-} civue_frames;
 
 // every frame of the animated gif, webp or png in `bytes`, for an app that
 // wants the pixels themselves, its longest side `max_pixels` at most when

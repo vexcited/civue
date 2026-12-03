@@ -94,6 +94,8 @@ struct Job {
   u64 limit;
   // every frame is wanted, at most `limit` bytes of them.
   bool animated;
+  // the app's, for a decode.
+  const civue_images_options *o;
 
   // what a read or a decode found, null when nothing. more than one frame
   // follow each other in `rgba`.
@@ -328,8 +330,45 @@ static void decode(Job *job) {
   }
 }
 
+// the app's own format, before civue's.
+static bool decode_app(Job *job) {
+  const civue_images_options *o = job->o;
+  civue_frames frames = {};
+  u32 asked = job->max_pixels < PIXELS_MAX ? job->max_pixels : 0;
+
+  if (!o || !o->decode ||
+      !o->decode(o->ctx, job->blob->data, job->blob->len, asked,
+                 job->animated ? job->limit : 0, &frames)) {
+    return false;
+  }
+
+  if (!frames.rgba || !frames.width || !frames.height || !frames.count) {
+    civue_frames_free(&frames);
+    return false;
+  }
+
+  job->rgba = frames.rgba;
+  job->width = frames.width;
+  job->height = frames.height;
+  job->frames = 1;
+
+  if (job->animated && frames.count > 1 && frames.delays) {
+    job->frames = frames.count;
+    job->delays = frames.delays;
+  }
+  else {
+    free(frames.delays);
+  }
+
+  return true;
+}
+
 static void decode_one(Job *job) {
   const Blob *b = job->blob;
+
+  if (decode_app(job)) {
+    return;
+  }
 
   if (!is_svg(b->data, b->len)) {
     civue__frames frames = {};
@@ -894,7 +933,8 @@ static void pump(civue_images *im) {
                      .blob = blob_keep(best->source->bytes),
                      .max_pixels = best->max_pixels,
                      .animated = best->animated,
-                     .limit = im->o.memory_bytes / FRAMES_SHARE});
+                     .limit = im->o.memory_bytes / FRAMES_SHARE,
+                     .o = &im->o});
   }
 
   im->pumping = false;
