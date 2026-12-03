@@ -50,8 +50,8 @@ typedef struct {
 } civue_slider_state;
 
 // a slider dragged anywhere in `r`, its values from min at the left of `track`
-// to max at its right, snapped to `step`. while focused the arrows step it, ten
-// steps with shift, home and end go to min and max.
+// to max at its right, snapped to `step` unless it is 0. while focused the
+// arrows step it, ten steps with shift, home and end go to min and max.
 civue_slider_state civue_slider(civue_ui *ui, civue_id id, civue_rect r,
                                 civue_rect track, double value, double min,
                                 double max, double anchor, double step);

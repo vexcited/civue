@@ -89,7 +89,7 @@ civue_slider_state civue_slider(civue_ui *ui, civue_id id, civue_rect r,
   if (s.response.dragging && ui->input.has_mouse) {
     f64 k =
       clamp((ui->input.mouse.x - track.x0) / fmax(rect_w(track), 1e-6), 0, 1);
-    f64 v = min + round(k * span / step) * step;
+    f64 v = min + (step > 0 ? round(k * span / step) * step : k * span);
     if (fabs(v - value) > 1e-9) {
       s.value = v;
       s.changed = true;
